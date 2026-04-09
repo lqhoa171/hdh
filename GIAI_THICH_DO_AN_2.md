@@ -1,4 +1,4 @@
-# GIẢI THÍCH CHI TIẾT ĐỒ ÁN 3
+# GIẢI THÍCH CHI TIẾT ĐỒ ÁN 2
 
 1. **Task 1**: Speed up system calls (USYSCALL)
 2. **Task 2**: Print page table (vmprint)
@@ -306,3 +306,562 @@ Thêm vào cuối hàm `exec()`, trước `return argc`: nếu `p->pid == 1` th�
 - Tham khảo hàm `freewalk()` trong `vm.c` - cũng duyệt page table đệ quy
 - Dùng macro `PTE2PA(pte)` để lấy physical address từ PTE
 - Dùng `%p` trong printf để in địa chỉ 64-bit hex
+
+
+---
+
+# TASK 3: LARGE FILE (Doubly-Indirect Block)
+
+## 🎯 MỤC TIÊU
+
+Tăng kích thước tối đa của file trong xv6 từ **268 blocks** lên **65803 blocks** bằng cách thêm hỗ trợ **doubly-indirect block**.
+
+---
+
+## 📊 TÌNH TRẠNG HIỆN TẠI (TRƯỚC KHI SỬA)
+
+### Cấu trúc inode gốc
+
+```
+addrs[0]  → data block 0        ─┐
+addrs[1]  → data block 1         │
+addrs[2]  → data block 2         │ 12 direct blocks
+...                               │
+addrs[11] → data block 11       ─┘
+addrs[12] → indirect block ──→ [0] → data block 12
+                                [1] → data block 13
+                                ...
+                                [255] → data block 267
+```
+
+**Giới hạn:** 12 (direct) + 256 (singly-indirect) = **268 blocks** = 268 KB
+
+### Các hằng số gốc (kernel/fs.h)
+
+```c
+#define NDIRECT 12                        // 12 direct blocks
+#define NINDIRECT (BSIZE / sizeof(uint))  // 1024/4 = 256
+#define MAXFILE (NDIRECT + NINDIRECT)     // 12 + 256 = 268
+```
+
+### Mảng addrs gốc
+
+```c
+// kernel/fs.h - struct dinode (on-disk)
+uint addrs[NDIRECT+1];   // addrs[13] → 12 direct + 1 indirect
+
+// kernel/file.h - struct inode (in-memory)
+uint addrs[NDIRECT+1];   // addrs[13] → giống dinode
+```
+
+**Quan trọng:** Mảng `addrs[]` có đúng **13 phần tử** (index 0-12). Kích thước này KHÔNG ĐƯỢC THAY ĐỔI vì nó ảnh hưởng đến kích thước `struct dinode` trên disk.
+
+---
+
+## 📊 CẤU TRÚC SAU KHI SỬA
+
+### Ý tưởng: Hy sinh 1 direct block → thêm 1 doubly-indirect block
+
+```
+addrs[0]  → data block 0        ─┐
+addrs[1]  → data block 1         │
+...                               │ 11 direct blocks (giảm từ 12 → 11)
+addrs[10] → data block 10       ─┘
+addrs[11] → singly-indirect block ──→ [0] → data block 11
+                                       [1] → data block 12
+                                       ...
+                                       [255] → data block 266
+addrs[12] → doubly-indirect block ──→ [0] → indirect block 0 ──→ [0] → data
+                                       │                          [1] → data
+                                       │                          ...
+                                       │                          [255] → data
+                                       [1] → indirect block 1 ──→ [0] → data
+                                       │                          ...
+                                       │                          [255] → data
+                                       ...
+                                       [255] → indirect block 255 ──→ ...
+```
+
+**Giới hạn mới:** 11 + 256 + 256×256 = 11 + 256 + 65536 = **65803 blocks**
+
+---
+
+## 🧮 TÍNH TOÁN CHI TIẾT
+
+### Tại sao giảm NDIRECT từ 12 → 11?
+
+Mảng `addrs[]` luôn có **NDIRECT + 1** phần tử. Nhưng bây giờ ta cần **2 slot** cho indirect:
+- Slot cho singly-indirect: `addrs[NDIRECT]` = `addrs[11]`
+- Slot cho doubly-indirect: `addrs[NDIRECT+1]` = `addrs[12]`
+
+Vậy tổng phần tử = `NDIRECT + 2` = 11 + 2 = **13** → vẫn giữ nguyên kích thước mảng!
+
+```
+Trước: addrs[13] = 12 direct + 1 indirect         = NDIRECT(12) + 1
+Sau:   addrs[13] = 11 direct + 1 indirect + 1 dbl = NDIRECT(11) + 2
+```
+
+### Tính MAXFILE mới
+
+```c
+NDIRECT = 11
+NINDIRECT = 256  (= BSIZE / sizeof(uint) = 1024 / 4)
+NDBLINDIRECT = 256 * 256 = 65536
+
+MAXFILE = NDIRECT + NINDIRECT + NDBLINDIRECT
+        = 11 + 256 + 65536
+        = 65803
+```
+
+---
+
+## 🔧 CÁCH THỰC HIỆN TỪNG BƯỚC
+
+### Bước 1: Sửa hằng số trong `kernel/fs.h`
+
+**Code gốc:**
+```c
+#define NDIRECT 12
+#define NINDIRECT (BSIZE / sizeof(uint))
+#define MAXFILE (NDIRECT + NINDIRECT)
+```
+
+**Code mới:**
+```c
+#define NDIRECT 11
+#define NINDIRECT (BSIZE / sizeof(uint))
+#define MAXFILE (NDIRECT + NINDIRECT + NINDIRECT * NINDIRECT)
+```
+
+**Giải thích:**
+- `NDIRECT` giảm từ 12 → 11 (hy sinh 1 direct block)
+- `NINDIRECT` giữ nguyên = 256
+- `MAXFILE` = 11 + 256 + 256×256 = 65803
+
+---
+
+### Bước 2: Sửa mảng `addrs[]` trong `kernel/fs.h` và `kernel/file.h`
+
+**Trong `kernel/fs.h` - struct dinode (on-disk inode):**
+
+```c
+// Code gốc:
+uint addrs[NDIRECT+1];   // khi NDIRECT=12 → addrs[13]
+
+// Code mới:
+uint addrs[NDIRECT+2];   // khi NDIRECT=11 → addrs[13] → CÙNG KÍCH THƯỚC!
+```
+
+**Trong `kernel/file.h` - struct inode (in-memory inode):**
+
+```c
+// Code gốc:
+uint addrs[NDIRECT+1];
+
+// Code mới:
+uint addrs[NDIRECT+2];
+```
+
+**Tại sao kích thước không đổi?**
+```
+Trước: NDIRECT+1 = 12+1 = 13 phần tử
+Sau:   NDIRECT+2 = 11+2 = 13 phần tử  ← GIỐNG NHAU!
+```
+
+Đây là điểm mấu chốt: ta giảm NDIRECT đi 1 để "nhường chỗ" cho doubly-indirect slot, nên tổng kích thước mảng vẫn là 13. Kích thước `struct dinode` trên disk không thay đổi → không cần format lại disk layout.
+
+---
+
+### Bước 3: Sửa hàm `bmap()` trong `kernel/fs.c`
+
+Hàm `bmap(ip, bn)` nhận logical block number `bn` và trả về disk block address. Ta cần thêm xử lý cho doubly-indirect.
+
+**Code gốc của `bmap()`:**
+
+```c
+static uint
+bmap(struct inode *ip, uint bn)
+{
+  uint addr, *a;
+  struct buf *bp;
+
+  // Phần 1: Direct blocks (bn = 0..11)
+  if(bn < NDIRECT){
+    if((addr = ip->addrs[bn]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[bn] = addr;
+    }
+    return addr;
+  }
+  bn -= NDIRECT;
+
+  // Phần 2: Singly-indirect blocks (bn = 0..255 sau khi trừ)
+  if(bn < NINDIRECT){
+    if((addr = ip->addrs[NDIRECT]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT] = addr;
+    }
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[bn]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[bn] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    return addr;
+  }
+
+  panic("bmap: out of range");
+}
+```
+
+**Code mới - thêm phần doubly-indirect trước `panic`:**
+
+```c
+static uint
+bmap(struct inode *ip, uint bn)
+{
+  uint addr, *a;
+  struct buf *bp;
+
+  // === Phần 1: Direct blocks (bn = 0..10) ===
+  if(bn < NDIRECT){
+    if((addr = ip->addrs[bn]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[bn] = addr;
+    }
+    return addr;
+  }
+  bn -= NDIRECT;
+
+  // === Phần 2: Singly-indirect blocks (bn = 0..255) ===
+  if(bn < NINDIRECT){
+    // Load indirect block, allocating if necessary.
+    if((addr = ip->addrs[NDIRECT]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT] = addr;
+    }
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[bn]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[bn] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    return addr;
+  }
+  bn -= NINDIRECT;
+
+  // === Phần 3: Doubly-indirect blocks (bn = 0..65535) ===
+  if(bn < NINDIRECT * NINDIRECT){
+    // --- Bước 3a: Load doubly-indirect block ---
+    // addrs[NDIRECT+1] chứa địa chỉ của doubly-indirect block
+    if((addr = ip->addrs[NDIRECT+1]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT+1] = addr;
+    }
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+
+    // --- Bước 3b: Tìm singly-indirect block bên trong ---
+    // bn / NINDIRECT = index vào doubly-indirect block
+    // Ví dụ: bn=300 → 300/256 = 1 → lấy indirect block thứ 1
+    if((addr = a[bn / NINDIRECT]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[bn / NINDIRECT] = addr;
+        log_write(bp);
+      } else {
+        brelse(bp);
+        return 0;
+      }
+    }
+    brelse(bp);
+
+    // --- Bước 3c: Load singly-indirect block và tìm data block ---
+    // bn % NINDIRECT = index vào singly-indirect block
+    // Ví dụ: bn=300 → 300%256 = 44 → lấy data block thứ 44
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[bn % NINDIRECT]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[bn % NINDIRECT] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    return addr;
+  }
+
+  panic("bmap: out of range");
+}
+```
+
+#### Giải thích luồng doubly-indirect bằng sơ đồ:
+
+```
+Cho bn = 300 (logical block thứ 300 trong vùng doubly-indirect)
+
+Bước 3a: Đọc doubly-indirect block từ addrs[NDIRECT+1]
+         ┌─────────────────────────────────┐
+         │ doubly-indirect block            │
+         │ [0] → indirect block 0           │
+         │ [1] → indirect block 1  ◄── 300/256 = 1
+         │ [2] → indirect block 2           │
+         │ ...                              │
+         │ [255] → indirect block 255       │
+         └─────────────────────────────────┘
+
+Bước 3b: Đọc indirect block 1
+         ┌─────────────────────────────────┐
+         │ indirect block 1                 │
+         │ [0] → data block                 │
+         │ ...                              │
+         │ [44] → data block  ◄── 300%256 = 44
+         │ ...                              │
+         │ [255] → data block               │
+         └─────────────────────────────────┘
+
+Bước 3c: Trả về địa chỉ data block tại index 44
+```
+
+---
+
+### Bước 4: Sửa hàm `itrunc()` trong `kernel/fs.c`
+
+Hàm `itrunc()` giải phóng tất cả blocks của file. Ta cần thêm code giải phóng doubly-indirect blocks.
+
+**Code gốc của `itrunc()`:**
+
+```c
+void
+itrunc(struct inode *ip)
+{
+  int i, j;
+  struct buf *bp;
+  uint *a;
+
+  // Giải phóng direct blocks
+  for(i = 0; i < NDIRECT; i++){
+    if(ip->addrs[i]){
+      bfree(ip->dev, ip->addrs[i]);
+      ip->addrs[i] = 0;
+    }
+  }
+
+  // Giải phóng singly-indirect blocks
+  if(ip->addrs[NDIRECT]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT]);
+    a = (uint*)bp->data;
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j])
+        bfree(ip->dev, a[j]);
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT]);
+    ip->addrs[NDIRECT] = 0;
+  }
+
+  ip->size = 0;
+  iupdate(ip);
+}
+```
+
+**Code mới - thêm phần giải phóng doubly-indirect (trước `ip->size = 0`):**
+
+```c
+void
+itrunc(struct inode *ip)
+{
+  int i, j, k;
+  struct buf *bp, *bp2;
+  uint *a, *a2;
+
+  // === Giải phóng direct blocks ===
+  for(i = 0; i < NDIRECT; i++){
+    if(ip->addrs[i]){
+      bfree(ip->dev, ip->addrs[i]);
+      ip->addrs[i] = 0;
+    }
+  }
+
+  // === Giải phóng singly-indirect blocks ===
+  if(ip->addrs[NDIRECT]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT]);
+    a = (uint*)bp->data;
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j])
+        bfree(ip->dev, a[j]);
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT]);
+    ip->addrs[NDIRECT] = 0;
+  }
+
+  // === Giải phóng doubly-indirect blocks ===
+  if(ip->addrs[NDIRECT+1]){
+    // Đọc doubly-indirect block
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    a = (uint*)bp->data;
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]){
+        // Đọc từng singly-indirect block bên trong
+        bp2 = bread(ip->dev, a[j]);
+        a2 = (uint*)bp2->data;
+        for(k = 0; k < NINDIRECT; k++){
+          // Giải phóng từng data block
+          if(a2[k])
+            bfree(ip->dev, a2[k]);
+        }
+        brelse(bp2);
+        // Giải phóng singly-indirect block
+        bfree(ip->dev, a[j]);
+      }
+    }
+    brelse(bp);
+    // Giải phóng doubly-indirect block
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
+  }
+
+  ip->size = 0;
+  iupdate(ip);
+}
+```
+
+#### Giải thích luồng giải phóng:
+
+```
+Giải phóng doubly-indirect = 3 tầng (từ trong ra ngoài):
+
+Tầng 3 (trong cùng): bfree(data blocks)
+    ↑
+Tầng 2 (giữa):       bfree(singly-indirect blocks)
+    ↑
+Tầng 1 (ngoài cùng): bfree(doubly-indirect block)
+
+Thứ tự: Phải giải phóng data blocks TRƯỚC,
+         rồi mới giải phóng indirect blocks,
+         cuối cùng mới giải phóng doubly-indirect block.
+         (Vì nếu free block cha trước, ta mất pointer đến block con)
+```
+
+**Lưu ý quan trọng:**
+- Mỗi `bread()` phải có `brelse()` tương ứng (giải phóng buffer cache)
+- Dùng 2 biến buffer riêng biệt: `bp` cho doubly-indirect, `bp2` cho singly-indirect
+- Dùng 2 biến pointer riêng biệt: `a` cho doubly-indirect, `a2` cho singly-indirect
+
+---
+
+### Bước 5: Kiểm tra `kernel/param.h`
+
+Trên branch `fs`, file đã được cấu hình sẵn:
+
+```c
+#ifdef LAB_FS
+#define FSSIZE       200000  // size of file system in blocks
+#endif
+```
+
+`FSSIZE = 200000` đủ lớn để chứa file 65803 blocks. Không cần sửa gì thêm.
+
+---
+
+## 🔍 TỔNG KẾT CÁC FILE CẦN SỬA
+
+| File | Thay đổi |
+|------|----------|
+| `kernel/fs.h` | `NDIRECT` 12→11, `MAXFILE` thêm doubly-indirect, `addrs[NDIRECT+2]` |
+| `kernel/file.h` | `addrs[NDIRECT+2]` |
+| `kernel/fs.c` | Sửa `bmap()` thêm doubly-indirect, sửa `itrunc()` giải phóng doubly-indirect |
+
+---
+
+## ⚠️ LƯU Ý QUAN TRỌNG
+
+### 1. Luôn `brelse()` sau `bread()`
+Mỗi lần gọi `bread()` để đọc block vào buffer cache, PHẢI gọi `brelse()` để giải phóng. Nếu quên → buffer cache bị đầy → kernel panic.
+
+### 2. Chỉ `log_write()` khi thay đổi nội dung block
+Trong `bmap()`, chỉ gọi `log_write(bp)` khi ta ghi địa chỉ mới vào block (allocate block mới). Nếu chỉ đọc thì không cần.
+
+### 3. Allocate on demand
+Giống `bmap()` gốc, chỉ allocate block khi cần (lazy allocation). Nếu `balloc()` trả về 0 (hết disk space), phải xử lý đúng cách.
+
+### 4. Rebuild fs.img sau khi sửa
+Vì thay đổi `NDIRECT` ảnh hưởng đến `mkfs`, cần chạy:
+```bash
+$ make clean
+$ make qemu
+```
+`make clean` sẽ xóa `fs.img` cũ, `make` sẽ build lại `mkfs` với `NDIRECT` mới và tạo `fs.img` mới.
+
+### 5. Kiểm tra kết quả
+Chạy trong xv6:
+```
+$ bigfile
+...................................................................................
+wrote 65803 blocks
+done; ok
+$ usertests
+...
+ALL TESTS PASSED
+```
+
+---
+
+## 🧠 SƠ ĐỒ TỔNG QUAN CUỐI CÙNG
+
+```
+                        struct inode
+                    ┌──────────────────┐
+                    │ addrs[0]  ──────────→ data block 0
+                    │ addrs[1]  ──────────→ data block 1
+                    │ ...                │
+                    │ addrs[10] ──────────→ data block 10
+                    │                    │
+                    │ addrs[11] ─────┐   │  (singly-indirect)
+                    │                │   │
+                    │ addrs[12] ──┐  │   │  (doubly-indirect)
+                    └─────────────┼──┼───┘
+                                  │  │
+                    ┌─────────────┘  └──────────────────┐
+                    │                                    │
+                    ▼                                    ▼
+        ┌───────────────────┐              ┌───────────────────┐
+        │ doubly-indirect   │              │ singly-indirect   │
+        │ block             │              │ block             │
+        │ [0] ──→ ind blk 0 │              │ [0] ──→ data 11   │
+        │ [1] ──→ ind blk 1 │              │ [1] ──→ data 12   │
+        │ ...               │              │ ...               │
+        │ [255]→ ind blk 255│              │ [255]→ data 266   │
+        └───────────────────┘              └───────────────────┘
+                    │
+                    ▼
+        ┌───────────────────┐
+        │ indirect block 0  │
+        │ [0] ──→ data 267  │
+        │ [1] ──→ data 268  │
+        │ ...               │
+        │ [255]→ data 522   │
+        └───────────────────┘
+
+Tổng: 11 + 256 + 256×256 = 65803 blocks
+```
